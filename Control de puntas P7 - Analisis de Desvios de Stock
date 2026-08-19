@@ -1,0 +1,658 @@
+import pandas as pd
+import numpy as np
+import os
+import sys
+import time
+from datetime import datetime
+from openpyxl import load_workbook
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
+
+
+# ============================================================
+# CONFIGURACIÓN
+# ============================================================
+
+
+CARPETA_INPUT = r"C:\Users\VME1494\OneDrive - MDLZ\Desktop\Control de puntas\Excel\P7\Para mail"
+UMBRAL_DESVIO_PCT = 0.05
+TOP_N = 5
+HEADER_ROW = 7  # Fila donde están los headers en las hojas de resumen
+
+HOJAS_RESUMEN = [
+    ('CAJAS', 'Resumen x TD x producto CAJAS'),
+    ('TONS', 'Resumen x TD x producto TONS'),
+]
+
+
+# ============================================================
+# LOG DE PROGRESO
+# ============================================================
+
+
+T_INICIO = time.time()
+
+
+def log(msg, nivel=0):
+    """Imprime con timestamp y flush inmediato.
+
+    El flush es importante: sin él Windows bufferea la salida y la terminal
+    parece congelada aunque el proceso esté avanzando.
+    """
+    print(f"[{time.time() - T_INICIO:7.1f}s] {'  ' * nivel}{msg}", flush=True)
+
+
+# ============================================================
+# ESTILOS
+# ============================================================
+
+
+MORADO_HEADER = PatternFill(start_color="4B0082", end_color="4B0082", fill_type="solid")
+GRIS_CLIENTE = PatternFill(start_color="D9D9D9", end_color="D9D9D9", fill_type="solid")
+ROJO_CLARO = PatternFill(start_color="FFC7CE", end_color="FFC7CE", fill_type="solid")
+AMARILLO_CLARO = PatternFill(start_color="FFEB9C", end_color="FFEB9C", fill_type="solid")
+
+
+FONT_HEADER = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+FONT_CLIENTE = Font(name="Calibri", size=11, bold=True, color="000000")
+FONT_NORMAL = Font(name="Calibri", size=10)
+FONT_TITULO = Font(name="Calibri", size=14, bold=True, color="4B0082")
+FONT_ROJO = Font(name="Calibri", size=10, color="C00000")
+FONT_VERDE = Font(name="Calibri", size=10, color="006100")
+
+
+THIN_BORDER = Border(
+    left=Side(style='thin'),
+    right=Side(style='thin'),
+    top=Side(style='thin'),
+    bottom=Side(style='thin')
+)
+
+
+ALIGN_CENTER = Alignment(horizontal='center', vertical='center')
+ALIGN_LEFT = Alignment(horizontal='left', vertical='center')
+ALIGN_RIGHT = Alignment(horizontal='right', vertical='center')
+
+
+
+
+# ============================================================
+# HELPERS DE HOJA
+# ============================================================
+
+
+def celdas_existentes(ws):
+    """Devuelve solo las celdas que realmente existen en la hoja.
+
+    NO usar ws.iter_rows() para recorrer una hoja completa: iter_rows recorre
+    hasta ws.max_row / ws.max_column y CREA un objeto Cell por cada posición
+    vacía. Estos archivos suelen tener formato aplicado hasta filas muy bajas
+    (fila 300.000, 1.048.576...), así que iter_rows termina creando millones de
+    celdas vacías: tarda minutos, dispara la RAM y después wb.save() tiene que
+    escribir todas esas celdas fantasma.
+
+    ws._cells es el diccionario interno {(fila, col): Cell} con las celdas que
+    de verdad existen, así que recorrerlo es proporcional al contenido real.
+    """
+    cells = getattr(ws, "_cells", None)
+    if cells is not None:
+        return list(cells.values())
+    # Fallback por si cambia la interna de openpyxl
+    return [c for fila in ws.iter_rows() for c in fila]
+
+
+def ultima_fila_real(ws):
+    """Última fila que realmente contiene un valor (ignora filas fantasma).
+
+    ws.max_row incluye filas que solo tienen formato, por eso no sirve para
+    decidir hasta dónde escribir fórmulas.
+    """
+    filas = [c.row for c in celdas_existentes(ws) if c.value is not None]
+    return max(filas) if filas else 0
+
+
+
+
+# ============================================================
+# FUNCIONES DE DATOS (pandas - rápido)
+# ============================================================
+
+
+def leer_hoja_resumen_stock(excel_file, sheet_name):
+    """Lee la hoja de resumen de stock.
+
+    Recibe un pd.ExcelFile ya abierto para no re-parsear el .xlsx en cada hoja
+    (antes cada pd.read_excel(filepath, ...) volvía a leer el archivo entero).
+
+    P7 tiene 13 columnas (ya NO tiene SO Teórico ni SO Reportado como P6).
+    """
+    df = pd.read_excel(excel_file, sheet_name=sheet_name, header=None, skiprows=HEADER_ROW)
+
+
+    # P7: 13 columnas
+    columnas = [
+        'Jefatura', 'TD', 'SKU', 'CUP', 'Cliente_Desc',
+        'Cierre_Stock_P05', 'SI_P06', 'SO_P06',
+        'Stock_Teorico', 'Stock_Reportado', 'Cut_Off',
+        'Stock_Desvio_Nominal', 'Stock_Desvio_Pct_Raw'
+    ]
+
+
+    df = df.iloc[:, :13]
+    df.columns = columnas
+
+
+    # Descartar filas totalmente vacías antes de convertir: si la hoja tiene
+    # filas fantasma esto recorta el DataFrame de entrada drásticamente.
+    df = df.dropna(how='all')
+
+
+    cols_numericas = [
+        'Cierre_Stock_P05', 'SI_P06', 'SO_P06',
+        'Stock_Teorico', 'Stock_Reportado', 'Cut_Off',
+        'Stock_Desvio_Nominal'
+    ]
+
+
+    for col in cols_numericas:
+        df[col] = pd.to_numeric(df[col], errors='coerce')
+
+
+    # La columna de % viene como texto con "%" - convertir
+    df['Stock_Desvio_Pct_Raw'] = df['Stock_Desvio_Pct_Raw'].astype(str).str.replace('%', '')
+    df['Stock_Desvio_Pct_Raw'] = pd.to_numeric(df['Stock_Desvio_Pct_Raw'], errors='coerce')
+
+
+    # Calcular desvío % de stock: (Stock Reportado / Stock Teórico) - 1
+    df['Stock_Desvio_Pct'] = np.where(
+        (df['Stock_Teorico'].notna()) & (df['Stock_Teorico'] != 0),
+        (df['Stock_Reportado'] / df['Stock_Teorico']) - 1,
+        np.nan
+    )
+
+
+    return df
+
+
+
+
+def top_desvios_sku_stock(df, umbral_pct, top_n):
+    """Top N SKUs por impacto nominal de STOCK."""
+    df_sku = df[df['SKU'].notna() & (df['SKU'] != '')].copy()
+    df_sku = df_sku[df_sku['Stock_Teorico'].notna() & (df_sku['Stock_Teorico'] != 0)].copy()
+
+
+    df_sku['Desvio_Nominal'] = df_sku['Stock_Desvio_Nominal']
+    df_sku['Desvio_Nominal_Abs'] = df_sku['Desvio_Nominal'].abs()
+    df_sku['Desvio_Pct'] = df_sku['Stock_Desvio_Pct']
+    df_sku['Desvio_Pct_Abs'] = df_sku['Desvio_Pct'].abs()
+
+
+    df_filtrado = df_sku[df_sku['Desvio_Pct_Abs'] > umbral_pct].copy()
+
+
+    df_top = (df_filtrado
+              .sort_values('Desvio_Nominal_Abs', ascending=False)
+              .groupby('TD').head(top_n)
+              .sort_values(['TD', 'Desvio_Nominal_Abs'], ascending=[True, False]))
+
+
+    return df_top[['Jefatura', 'TD', 'SKU', 'CUP', 'Cliente_Desc',
+                   'Stock_Teorico', 'Stock_Reportado', 'Desvio_Nominal', 'Desvio_Pct']]
+
+
+
+
+def top_desvios_cup_stock(df, umbral_pct, top_n):
+    """Top N CUPs por impacto nominal de STOCK, consolidando SKUs."""
+    df_det = df[df['SKU'].notna() & (df['SKU'] != '') & df['CUP'].notna()].copy()
+
+
+    df_cup = df_det.groupby(['Jefatura', 'TD', 'CUP']).agg(
+        Stock_Teorico=('Stock_Teorico', 'sum'),
+        Stock_Reportado=('Stock_Reportado', 'sum'),
+        Cant_SKUs=('SKU', 'nunique'),
+        Descripcion=('Cliente_Desc', 'first')
+    ).reset_index()
+
+
+    df_cup = df_cup[df_cup['Stock_Teorico'].notna() & (df_cup['Stock_Teorico'] != 0)].copy()
+
+
+    df_cup['Desvio_Nominal'] = df_cup['Stock_Teorico'] - df_cup['Stock_Reportado']
+    df_cup['Desvio_Nominal_Abs'] = df_cup['Desvio_Nominal'].abs()
+    df_cup['Desvio_Pct'] = (df_cup['Stock_Reportado'] / df_cup['Stock_Teorico']) - 1
+    df_cup['Desvio_Pct_Abs'] = df_cup['Desvio_Pct'].abs()
+
+
+    df_filtrado = df_cup[df_cup['Desvio_Pct_Abs'] > umbral_pct].copy()
+
+
+    df_top = (df_filtrado
+              .sort_values('Desvio_Nominal_Abs', ascending=False)
+              .groupby('TD').head(top_n)
+              .sort_values(['TD', 'Desvio_Nominal_Abs'], ascending=[True, False]))
+
+
+    return df_top[['Jefatura', 'TD', 'CUP', 'Descripcion', 'Cant_SKUs',
+                   'Stock_Teorico', 'Stock_Reportado', 'Desvio_Nominal', 'Desvio_Pct']]
+
+
+
+
+# ============================================================
+# FUNCIONES DE FORMATO EXCEL
+# ============================================================
+
+
+def escribir_seccion(ws, start_row, titulo, df_data, es_cup=False):
+    """Escribe una sección (SKU o CUP) con formato. Retorna la fila siguiente."""
+    row = start_row
+
+
+    ws.cell(row=row, column=1, value=titulo)
+    ws.cell(row=row, column=1).font = FONT_TITULO
+    row += 2
+
+
+    if df_data.empty:
+        ws.cell(row=row, column=1, value="Sin desvíos significativos detectados.")
+        ws.cell(row=row, column=1).font = Font(name="Calibri", size=10, italic=True)
+        return row + 2
+
+
+    # Headers
+    if es_cup:
+        headers = ['Cliente', 'CUP', 'Descripción', 'Cant SKUs',
+                   'Stock Teórico', 'Stock Reportado', 'Desvío Nominal', 'Desvío %']
+    else:
+        headers = ['Cliente', 'SKU', 'CUP', 'Descripción',
+                   'Stock Teórico', 'Stock Reportado', 'Desvío Nominal', 'Desvío %']
+
+
+    for col_idx, header in enumerate(headers, 1):
+        cell = ws.cell(row=row, column=col_idx, value=header)
+        cell.font = FONT_HEADER
+        cell.fill = MORADO_HEADER
+        cell.alignment = ALIGN_CENTER
+        cell.border = THIN_BORDER
+    row += 1
+
+
+    # Datos agrupados por cliente
+    current_td = None
+    for _, data_row in df_data.iterrows():
+        td = data_row['TD']
+
+
+        if td != current_td:
+            if current_td is not None:
+                row += 1
+            cell = ws.cell(row=row, column=1, value=f"► {td}")
+            cell.font = FONT_CLIENTE
+            cell.fill = GRIS_CLIENTE
+            for col_idx in range(1, len(headers) + 1):
+                ws.cell(row=row, column=col_idx).fill = GRIS_CLIENTE
+                ws.cell(row=row, column=col_idx).border = THIN_BORDER
+            row += 1
+            current_td = td
+
+
+        # Armar valores
+        if es_cup:
+            values = [
+                td,
+                int(data_row['CUP']) if pd.notna(data_row['CUP']) else '',
+                data_row.get('Descripcion', ''),
+                int(data_row['Cant_SKUs']) if pd.notna(data_row.get('Cant_SKUs')) else 1,
+                round(data_row['Stock_Teorico'], 1),
+                round(data_row['Stock_Reportado'], 1),
+                round(data_row['Desvio_Nominal'], 1),
+                data_row['Desvio_Pct']
+            ]
+        else:
+            values = [
+                td,
+                str(data_row['SKU']) if pd.notna(data_row['SKU']) else '',
+                int(data_row['CUP']) if pd.notna(data_row['CUP']) else '',
+                data_row['Cliente_Desc'] if pd.notna(data_row['Cliente_Desc']) else '',
+                round(data_row['Stock_Teorico'], 1),
+                round(data_row['Stock_Reportado'], 1),
+                round(data_row['Desvio_Nominal'], 1),
+                data_row['Desvio_Pct']
+            ]
+
+
+        for col_idx, value in enumerate(values, 1):
+            cell = ws.cell(row=row, column=col_idx, value=value)
+            cell.font = FONT_NORMAL
+            cell.border = THIN_BORDER
+
+
+            if col_idx == len(headers):  # Desvío %
+                cell.number_format = '0.0%'
+                cell.alignment = ALIGN_CENTER
+                if pd.notna(value) and isinstance(value, (int, float)):
+                    if abs(value) > 0.5:
+                        cell.fill = ROJO_CLARO
+                    elif abs(value) > 0.2:
+                        cell.fill = AMARILLO_CLARO
+            elif col_idx == len(headers) - 1:  # Desvío nominal
+                cell.number_format = '#,##0.0'
+                cell.alignment = ALIGN_RIGHT
+                if pd.notna(value) and isinstance(value, (int, float)):
+                    cell.font = FONT_ROJO if value < 0 else FONT_VERDE
+            elif col_idx in [len(headers) - 2, len(headers) - 3]:  # Stock Teórico / Reportado
+                cell.number_format = '#,##0.0'
+                cell.alignment = ALIGN_RIGHT
+            else:
+                cell.alignment = ALIGN_LEFT
+
+
+        row += 1
+
+
+    return row + 2
+
+
+
+
+def modificar_hojas_resumen(wb):
+    """
+    Modifica las hojas de resumen de P7:
+    - P7 ya tiene solo 13 columnas (no hay SO Teórico/Reportado para borrar)
+    - Reemplaza la columna 13 (% estático) con una FÓRMULA dinámica:
+      =IF(I{row}<>0,(J{row}/I{row})-1,"")
+    - Así el Excel recalcula automáticamente si se editan valores
+
+    Usa ultima_fila_real() en vez de ws.max_row: max_row incluye filas que solo
+    tienen formato, y escribir la fórmula en cientos de miles de filas vacías
+    hace que el proceso parezca colgado y que el archivo resultante se infle.
+    """
+    for sheet_name in [nombre for _, nombre in HOJAS_RESUMEN]:
+        if sheet_name not in wb.sheetnames:
+            log(f"(hoja no encontrada, se omite): {sheet_name}", nivel=2)
+            continue
+
+
+        ws = wb[sheet_name]
+        ultima = ultima_fila_real(ws)
+
+
+        if ws.max_row > ultima:
+            log(f"{sheet_name}: max_row={ws.max_row:,} pero última fila con datos={ultima:,} "
+                f"(filas fantasma ignoradas)", nivel=2)
+
+
+        if ultima <= HEADER_ROW:
+            log(f"{sheet_name}: sin filas de datos, no se escriben fórmulas", nivel=2)
+            continue
+
+
+        # Header en fila 7, columna M (13) - renombrar para claridad
+        ws.cell(row=HEADER_ROW, column=13, value="Stock Reportado vs Teórico %")
+        ws.cell(row=HEADER_ROW, column=13).font = Font(name="Calibri", size=11, bold=True)
+
+
+        # Reemplazar valores estáticos de col 13 con fórmula dinámica
+        for row in range(HEADER_ROW + 1, ultima + 1):
+            celda = ws.cell(row=row, column=13)
+            celda.value = f'=IF(I{row}<>0,(J{row}/I{row})-1,"")'
+            celda.number_format = '0%'
+
+
+        log(f"{sheet_name}: {ultima - HEADER_ROW:,} filas con fórmula (M{HEADER_ROW + 1}:M{ultima})",
+            nivel=2)
+
+
+
+
+def limpiar_vinculos_externos(wb):
+    """
+    Elimina del workbook toda referencia a vínculos externos (external links)
+    antes de guardarlo.
+
+    Los archivos de origen se generaron con fórmulas que apuntan a otro libro
+    Excel, y openpyxl no reescribe correctamente /xl/externalLinks/*.xml al
+    guardar (wb.save() vuelve a escribir esa parte del paquete siempre que
+    wb._external_links tenga contenido). El resultado es que Excel detecta el
+    XML como inválido y muestra el cartel de reparación al abrir el archivo.
+    Como ya no necesitamos esas referencias (solo nos interesan los valores),
+    la solución es quitarlas del todo antes de wb.save():
+
+      1. Vínculos externos registrados a nivel de workbook.
+      2. Defined names (a nivel de workbook y de hoja) que apuntan a un
+         archivo externo, reconocibles porque su valor contiene '['
+         (ej. "[1]Hoja1!$A$1" o "'C:\\ruta\\[Origen.xlsx]Hoja1'!$A$1").
+      3. Fórmulas de celda que referencian un archivo externo de la misma
+         forma (contienen '[' después del '=').
+    """
+    # 1. Vínculos externos del workbook
+    n_links = len(getattr(wb, "_external_links", []))
+    if hasattr(wb, "_external_links"):
+        wb._external_links = []
+
+
+    # 2. Defined names con referencias externas (workbook y hojas)
+    #    En openpyxl >= 3.1 defined_names es un DefinedNameDict: se itera
+    #    con .items() y se borra con del wb.defined_names[nombre].
+    def _quitar_defined_names_externos(defined_names):
+        nombres_externos = [
+            nombre for nombre, defn in defined_names.items()
+            if defn.value and '[' in defn.value
+        ]
+        for nombre in nombres_externos:
+            del defined_names[nombre]
+        return len(nombres_externos)
+
+
+    n_names = _quitar_defined_names_externos(wb.defined_names)
+    for ws in wb.worksheets:
+        n_names += _quitar_defined_names_externos(ws.defined_names)
+
+
+    # 3. Fórmulas de celda con referencias externas.
+    #    Se recorren solo las celdas existentes (ver celdas_existentes): usar
+    #    ws.iter_rows() acá era lo que colgaba el proceso en archivos grandes.
+    n_formulas = 0
+    for ws in wb.worksheets:
+        for cell in celdas_existentes(ws):
+            valor = cell.value
+            if isinstance(valor, str) and valor.startswith('=') and '[' in valor:
+                cell.value = None
+                n_formulas += 1
+
+
+    log(f"Vínculos externos: {n_links} link(s), {n_names} defined name(s), "
+        f"{n_formulas} fórmula(s) eliminadas", nivel=2)
+
+
+
+
+def agregar_hojas_desvios_stock(filepath):
+    """
+    Proceso completo para un archivo P7:
+    1. Lee datos con pandas (una sola apertura del .xlsx para las dos hojas)
+    2. Abre el workbook y elimina vínculos externos (evita el cartel de
+       reparación al abrir el archivo en Excel)
+    3. Modifica hojas de resumen reemplazando % estático con fórmula
+    4. Agrega hojas 'Desvio Stock Cajas' y 'Desvio Stock Toneladas'
+    """
+    nombre_archivo = os.path.basename(filepath)
+    jefatura = nombre_archivo.replace('Control de puntas P7 ', '').replace('.xlsx', '')
+
+
+    # PASO 1: Leer datos con pandas.
+    # pd.ExcelFile abre y parsea el .xlsx UNA sola vez para las dos hojas;
+    # antes cada pd.read_excel(filepath, ...) volvía a parsear todo el archivo.
+    log("PASO 1/6 · Leyendo datos con pandas...", nivel=1)
+    t0 = time.time()
+    resultados = {}
+    with pd.ExcelFile(filepath, engine='openpyxl') as xls:
+        log(f"archivo abierto ({time.time() - t0:.1f}s) · hojas: {len(xls.sheet_names)}", nivel=2)
+        for tipo, sheet in HOJAS_RESUMEN:
+            t_hoja = time.time()
+            try:
+                df = leer_hoja_resumen_stock(xls, sheet)
+                resultados[f'SKU_{tipo}'] = top_desvios_sku_stock(df, UMBRAL_DESVIO_PCT, TOP_N)
+                resultados[f'CUP_{tipo}'] = top_desvios_cup_stock(df, UMBRAL_DESVIO_PCT, TOP_N)
+                log(f"[{tipo}] {len(df):,} filas | Top {TOP_N} SKU: {len(resultados[f'SKU_{tipo}'])} "
+                    f"| Top {TOP_N} CUP: {len(resultados[f'CUP_{tipo}'])} "
+                    f"({time.time() - t_hoja:.1f}s)", nivel=2)
+            except Exception as e:
+                log(f"[ERROR] {sheet}: {e}", nivel=2)
+
+
+    # PASO 2: Abrir workbook para escritura (lo más lento en archivos grandes)
+    log(f"PASO 2/6 · Abriendo workbook para escritura (puede tardar)...", nivel=1)
+    t0 = time.time()
+    wb = load_workbook(filepath)
+    log(f"workbook abierto en {time.time() - t0:.1f}s · {len(wb.sheetnames)} hojas", nivel=2)
+
+
+    # PASO 3: Eliminar vínculos externos para que el archivo abra sin carteles
+    log("PASO 3/6 · Eliminando vínculos externos...", nivel=1)
+    t0 = time.time()
+    limpiar_vinculos_externos(wb)
+    log(f"limpieza en {time.time() - t0:.1f}s", nivel=2)
+
+
+    # PASO 4: Modificar hojas de resumen (fórmula reemplaza % estático)
+    log("PASO 4/6 · Escribiendo fórmula dinámica en hojas de resumen...", nivel=1)
+    t0 = time.time()
+    modificar_hojas_resumen(wb)
+    log(f"fórmulas en {time.time() - t0:.1f}s", nivel=2)
+
+
+    # PASO 5: Crear hojas de desvíos (borrando las previas si es re-ejecución)
+    log("PASO 5/6 · Creando hojas de desvíos...", nivel=1)
+    t0 = time.time()
+    for nombre_hoja in ['Desvio Stock Cajas', 'Desvio Stock Toneladas']:
+        if nombre_hoja in wb.sheetnames:
+            del wb[nombre_hoja]
+
+
+    for tipo, nombre_hoja in [('CAJAS', 'Desvio Stock Cajas'),
+                              ('TONS', 'Desvio Stock Toneladas')]:
+        ws = wb.create_sheet(title=nombre_hoja)
+
+
+        df_sku = resultados.get(f'SKU_{tipo}', pd.DataFrame())
+        df_cup = resultados.get(f'CUP_{tipo}', pd.DataFrame())
+        unidad = "Cajas" if tipo == "CAJAS" else "Toneladas"
+
+
+        # Títulos
+        ws.cell(row=1, column=1, value=f"ANÁLISIS DE DESVÍOS STOCK P7 - {jefatura}")
+        ws.cell(row=1, column=1).font = Font(name="Calibri", size=16, bold=True, color="4B0082")
+
+
+        ws.cell(row=2, column=1, value=f"Top {TOP_N} por impacto nominal | Umbral: ±{int(UMBRAL_DESVIO_PCT*100)}% | Unidad: {unidad}")
+        ws.cell(row=2, column=1).font = Font(name="Calibri", size=10, italic=True, color="666666")
+
+
+        ws.cell(row=3, column=1, value=f"Stock Teórico vs Stock Reportado | Generado: {datetime.now().strftime('%d/%m/%Y %H:%M')}")
+        ws.cell(row=3, column=1).font = Font(name="Calibri", size=9, color="999999")
+
+
+        # Secciones
+        row = 5
+        row = escribir_seccion(ws, row, f"TOP {TOP_N} SKU POR CLIENTE (Mayor impacto nominal)", df_sku, es_cup=False)
+        row += 1
+        escribir_seccion(ws, row, f"TOP {TOP_N} CUP POR CLIENTE (Consolidado)", df_cup, es_cup=True)
+
+
+        # Anchos de columna
+        anchos = [25, 18, 12, 35, 14, 14, 14, 12]
+        for i, ancho in enumerate(anchos, 1):
+            ws.column_dimensions[get_column_letter(i)].width = ancho
+
+
+        log(f"'{nombre_hoja}': {len(df_sku)} filas SKU + {len(df_cup)} filas CUP", nivel=2)
+
+
+    log(f"hojas creadas en {time.time() - t0:.1f}s", nivel=2)
+
+
+    # PASO 6: Guardar (en archivos grandes es el paso más lento)
+    log("PASO 6/6 · Guardando archivo (puede tardar en archivos grandes)...", nivel=1)
+    t0 = time.time()
+    wb.save(filepath)
+    wb.close()
+    mb = os.path.getsize(filepath) / (1024 * 1024)
+    log(f"✓ Guardado: {nombre_archivo} ({mb:.1f} MB) en {time.time() - t0:.1f}s", nivel=1)
+
+
+
+
+# ============================================================
+# EJECUCIÓN PRINCIPAL
+# ============================================================
+
+
+if __name__ == "__main__":
+    print("=" * 70, flush=True)
+    print("  ANÁLISIS DE DESVÍOS DE STOCK - CONTROL DE PUNTAS P7", flush=True)
+    print(f"  Top {TOP_N} por impacto nominal | Umbral: ±{int(UMBRAL_DESVIO_PCT*100)}%", flush=True)
+    print(f"  Fecha: {datetime.now().strftime('%Y-%m-%d %H:%M')}", flush=True)
+    print("=" * 70, flush=True)
+
+
+    # Filtro opcional por línea de comandos, para reprocesar un solo archivo:
+    #   python "Control de puntas P7 - Analisis de Desvios de Stock" Capital
+    filtro = sys.argv[1] if len(sys.argv) > 1 else None
+
+
+    archivos = sorted(f for f in os.listdir(CARPETA_INPUT)
+                      if f.endswith('.xlsx') and f.startswith('Control de puntas'))
+
+
+    if filtro:
+        archivos = [f for f in archivos if filtro.lower() in f.lower()]
+        log(f"Filtro aplicado: '{filtro}'")
+
+
+    if not archivos:
+        log(f"⚠ No se encontraron archivos en: {CARPETA_INPUT}")
+    else:
+        log(f"📁 Archivos encontrados: {len(archivos)}")
+        for f in archivos:
+            mb = os.path.getsize(os.path.join(CARPETA_INPUT, f)) / (1024 * 1024)
+            log(f"- {f} ({mb:.1f} MB)", nivel=1)
+
+
+        errores = []
+        for i, archivo in enumerate(archivos, 1):
+            filepath = os.path.join(CARPETA_INPUT, archivo)
+            jefatura = archivo.replace('Control de puntas P7 ', '').replace('.xlsx', '')
+
+
+            print("", flush=True)
+            log("-" * 60)
+            log(f"📊 [{i}/{len(archivos)}] Procesando: {jefatura}")
+            log("-" * 60)
+
+
+            t0 = time.time()
+            try:
+                agregar_hojas_desvios_stock(filepath)
+                log(f"⏱ Total del archivo: {time.time() - t0:.1f}s", nivel=1)
+            except Exception as e:
+                errores.append((jefatura, e))
+                log(f"❌ ERROR en {jefatura}: {type(e).__name__}: {e}", nivel=1)
+                log("   (se continúa con el resto de los archivos)", nivel=1)
+
+
+        print("", flush=True)
+        print("=" * 70, flush=True)
+        log(f"✅ PROCESO FINALIZADO · {len(archivos) - len(errores)}/{len(archivos)} archivos OK "
+            f"en {time.time() - T_INICIO:.1f}s")
+        if errores:
+            for jefatura, e in errores:
+                log(f"❌ {jefatura}: {type(e).__name__}: {e}", nivel=1)
+        print("=" * 70, flush=True)
+        print("  Cada archivo procesado ahora tiene:", flush=True)
+        print("    - Vínculos externos eliminados (sin cartel de reparación al abrir)", flush=True)
+        print("    - Hojas resumen: col M con fórmula dinámica (% stock)", flush=True)
+        print(f"    - Hoja 'Desvio Stock Cajas' con Top {TOP_N} SKU + CUP", flush=True)
+        print(f"    - Hoja 'Desvio Stock Toneladas' con Top {TOP_N} SKU + CUP", flush=True)
