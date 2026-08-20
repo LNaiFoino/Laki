@@ -1,0 +1,4 @@
+python-calamine
+pandas
+numpy
+openpyxl
